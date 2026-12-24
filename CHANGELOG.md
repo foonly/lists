@@ -1,5 +1,12 @@
 # Changelog
 
+### 1.8.2 (2026-12-24)
+
+#### Bug Fixes
+
+- sync: prevent stale overwrites, protect edits, and recover on wake (70770af)
+- list: use local draft row for inline add and flush sync on leave (2a0beb7)
+
 ### 1.8.1 (2026-11-20)
 
 #### Bug Fixes
