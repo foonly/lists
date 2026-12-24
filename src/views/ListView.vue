@@ -13,6 +13,7 @@ import AppBar from "@/components/AppBar.vue";
 import SyncStatus from "@/components/SyncStatus.vue";
 import GroupHeader from "@/components/GroupHeader.vue";
 import ListItemRow from "@/components/ListItemRow.vue";
+import DraftItemRow from "@/components/DraftItemRow.vue";
 import ListItemEditor from "@/components/ListItemEditor.vue";
 
 const route = useRoute();
@@ -31,7 +32,17 @@ const toastTimeout = ref<ReturnType<typeof setTimeout> | null>(null);
 
 // Editing state
 const editingItemId = ref<string | null>(null);
-const newlyAddedItemId = ref<string | null>(null);
+const inlineEditingItemId = ref<string | null>(null);
+/** Group currently hosting an unsaved inline draft row ("" = Ungrouped, null = none). */
+const draftGroup = ref<string | null>(null);
+
+watch(
+	[editingItemId, inlineEditingItemId],
+	([modalId, inlineId]) => {
+		listStore.editing = modalId !== null || inlineId !== null;
+	},
+	{ flush: "sync" },
+);
 
 const editingItem = computed(() => {
 	if (!editingItemId.value) return null;
@@ -48,13 +59,11 @@ const editingItem = computed(() => {
 
 function handleEdit(id: string) {
 	editingItemId.value = id;
-	listStore.editing = true;
 }
 
 function handleCancelEdit() {
 	const id = editingItemId.value;
 	editingItemId.value = null;
-	listStore.editing = false;
 	// Cancelled the editor on an item that still has no text.
 	if (id) handleDiscard(id);
 }
@@ -73,7 +82,14 @@ async function handleUpdate(payload: {
 		group: payload.group,
 	});
 	editingItemId.value = null;
-	listStore.editing = false;
+}
+
+function handleInlineEditingChange(id: string, isEditing: boolean) {
+	if (isEditing) {
+		inlineEditingItemId.value = id;
+	} else if (inlineEditingItemId.value === id) {
+		inlineEditingItemId.value = null;
+	}
 }
 
 const syncId = computed(() => route.params.syncId as string);
@@ -94,6 +110,9 @@ const allGroupedItems = computed(() => {
 			groups.set(groupName, []);
 		}
 		groups.get(groupName)!.push(item);
+	}
+	if (draftGroup.value !== null && !groups.has(draftGroup.value)) {
+		groups.set(draftGroup.value, []);
 	}
 
 	// Move ungrouped ("") to the end of the entry list
@@ -201,20 +220,19 @@ async function handleAdd(payload: {
 	});
 }
 
-async function handleAddInline(groupName?: string) {
-	const id = await listStore.addItem("", {
-		group: groupName || undefined,
+function handleAddInline(groupName?: string) {
+	draftGroup.value = groupName ?? "";
+}
+
+async function handleCommitDraft(text: string, group: string | null) {
+	draftGroup.value = null;
+	await listStore.addItem(text, {
+		group: group ?? undefined,
 	});
-	if (id) {
-		newlyAddedItemId.value = id;
-		nextTick(() => {
-			setTimeout(() => {
-				if (newlyAddedItemId.value === id) {
-					newlyAddedItemId.value = null;
-				}
-			}, 1000);
-		});
-	}
+}
+
+function handleCancelDraft() {
+	draftGroup.value = null;
 }
 
 /** Remove an item that was added inline but never given any text. */
@@ -500,7 +518,6 @@ watch(
 								<ListItemRow
 									:item="item"
 									:checksum-match="getChecksumMatch(item)"
-									:auto-focus="newlyAddedItemId === item.id"
 									@toggle-done="handleToggleDone(item.id)"
 									@delete="handleDelete(item.id)"
 									@discard="handleDiscard(item.id)"
@@ -509,9 +526,19 @@ watch(
 									@move-to-group="
 										(text, group) => handleMoveToGroup(item.id, text, group)
 									"
+									@editing-change="
+										(isEditing) => handleInlineEditingChange(item.id, isEditing)
+									"
 								/>
 							</div>
 						</div>
+						<DraftItemRow
+							v-if="draftGroup === groupName"
+							:key="`draft-${groupName}`"
+							:group="groupName || null"
+							@commit="handleCommitDraft"
+							@cancel="handleCancelDraft"
+						/>
 					</template>
 
 					<!-- Placeholder for adding to ungrouped if it's empty -->

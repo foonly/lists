@@ -79,6 +79,18 @@ export const useListStore = defineStore("list", () => {
 			syncMeta.value.isOffline = true;
 		});
 
+		// Flush pending edits immediately when the user switches apps, locks
+		// their phone, or closes the tab so changes aren't stranded by the 2 s
+		// debounce timer.
+		document.addEventListener("visibilitychange", () => {
+			if (document.visibilityState === "hidden") {
+				flushSync();
+			}
+		});
+		window.addEventListener("pagehide", () => {
+			flushSync();
+		});
+
 		// Sync hub status
 		const hub = getHub();
 		watch(
@@ -107,6 +119,7 @@ export const useListStore = defineStore("list", () => {
 	/** A sync was skipped (editing, or one already running) and must run later. */
 	let pendingResync = false;
 	let pendingForce = false;
+	let pendingKeepalive = false;
 
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -326,10 +339,12 @@ export const useListStore = defineStore("list", () => {
 
 	function runPendingResync(): void {
 		const force = pendingForce;
+		const keepalive = pendingKeepalive;
 		pendingResync = false;
 		pendingForce = false;
-		if (force) {
-			sync(0, true).catch(() => {
+		pendingKeepalive = false;
+		if (force || keepalive) {
+			sync(0, force, keepalive).catch(() => {
 				/* errors captured in syncMeta */
 			});
 		} else {
@@ -417,24 +432,62 @@ export const useListStore = defineStore("list", () => {
 		}
 	}
 
+	function flushSync(): void {
+		if (!credentials.value || !blob.value || !navigator.onLine) return;
+		const hasPendingChanges =
+			syncMeta.value.dirty ||
+			debounceTimer !== null ||
+			(lastKnownRemoteJson !== null &&
+				stableStringify(blob.value) !== lastKnownRemoteJson);
+		if (!hasPendingChanges) return;
+		if (debounceTimer !== null) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		sync(0, false, true).catch(() => {
+			/* errors captured in syncMeta */
+		});
+	}
+
 	async function closeList(): Promise<void> {
 		// Invalidate all in-flight work for this list before anything else.
 		session++;
 		if (credentials.value) {
 			getHub().unsubscribe(credentials.value.syncId);
 		}
+		const hadPendingTimer = debounceTimer !== null;
 		stopAllTimers();
 		pendingResync = false;
 		pendingForce = false;
+		pendingKeepalive = false;
 		// The item editor may still have been open when the list was left.
 		editing.value = false;
 
-		// Snapshot what to persist, then clear state synchronously so nothing
-		// can observe a half-closed list while the write is pending.
+		// Snapshot what to persist and (if dirty) flush to the server, then
+		// clear state synchronously so nothing can observe a half-closed list
+		// while the writes are pending.
 		let snapshot: { key: string; json: string } | null = null;
+		let flushSnapshot: {
+			creds: ListCredentials;
+			blobJson: string;
+			remoteExists: boolean;
+		} | null = null;
+
 		if (blob.value && credentials.value) {
 			rememberLocally();
+			const blobJson = stableStringify(blob.value);
 			snapshot = { key: idbKey(), json: JSON.stringify(blob.value) };
+			const hasUnsyncedChanges =
+				syncMeta.value.dirty ||
+				hadPendingTimer ||
+				(lastKnownRemoteJson !== null && blobJson !== lastKnownRemoteJson);
+			if (hasUnsyncedChanges && navigator.onLine) {
+				flushSnapshot = {
+					creds: credentials.value,
+					blobJson,
+					remoteExists: remoteExistsConfirmed.value,
+				};
+			}
 		}
 
 		blob.value = null;
@@ -447,6 +500,43 @@ export const useListStore = defineStore("list", () => {
 		if (snapshot) {
 			await idbSet(snapshot.key, snapshot.json);
 		}
+
+		if (flushSnapshot) {
+			const { creds, blobJson, remoteExists } = flushSnapshot;
+			const client = getClient();
+			try {
+				let toPush = JSON.parse(blobJson) as ListBlob;
+				let exists = remoteExists;
+				if (!exists) {
+					const remote = await pullBlob(
+						creds.syncId,
+						creds.secret,
+						creds.cryptKey,
+						ListBlobSchema,
+						client,
+					);
+					if (remote) {
+						exists = true;
+						toPush = {
+							version: 1,
+							items: mergeListItems(toPush.items, remote.data.items),
+						};
+					}
+				}
+				await pushBlob(
+					creds.syncId,
+					creds.cryptKey,
+					creds.secret,
+					toPush,
+					client,
+					exists,
+					true,
+				);
+			} catch {
+				// Best effort: IndexedDB already has the latest local state and
+				// will merge & push on the next open.
+			}
+		}
 	}
 
 	async function addItem(
@@ -458,6 +548,8 @@ export const useListStore = defineStore("list", () => {
 		},
 	): Promise<string | undefined> {
 		if (!blob.value) return;
+		const trimmed = text.trim();
+		if (!trimmed) return;
 
 		const un = getUsername();
 		const now = Date.now();
@@ -474,7 +566,7 @@ export const useListStore = defineStore("list", () => {
 			id: nanoid(),
 			createdBy: un,
 			createdAt: now,
-			text: tracked(text, un, now),
+			text: tracked(trimmed, un, now),
 			quantity: tracked(opts?.quantity ?? null, un, now),
 			unit: tracked(opts?.unit ?? null, un, now),
 			group: tracked(opts?.group ?? null, un, now),
@@ -682,7 +774,11 @@ export const useListStore = defineStore("list", () => {
 		}
 	}
 
-	async function sync(retryCount = 0, force = false): Promise<void> {
+	async function sync(
+		retryCount = 0,
+		force = false,
+		keepalive = false,
+	): Promise<void> {
 		// Capture the list this sync belongs to; every await below re-checks
 		// `gen` so a sync can't touch a list that was opened after it started.
 		const creds = credentials.value;
@@ -694,6 +790,7 @@ export const useListStore = defineStore("list", () => {
 		if (editing.value || syncingSession === gen) {
 			pendingResync = true;
 			pendingForce ||= force;
+			pendingKeepalive ||= keepalive;
 			return;
 		}
 
@@ -761,6 +858,7 @@ export const useListStore = defineStore("list", () => {
 					JSON.parse(pushedJson) as ListBlob,
 					client,
 					remoteExistsConfirmed.value,
+					keepalive,
 				);
 				if (gen !== session) return;
 				remoteExistsConfirmed.value = true;
@@ -836,6 +934,7 @@ export const useListStore = defineStore("list", () => {
 		deleteDoneItems,
 		reorderItem,
 		sync,
+		flushSync,
 		updateChecksums,
 		saveToIndexedDB,
 		loadFromIndexedDB,

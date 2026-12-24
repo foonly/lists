@@ -51,6 +51,7 @@ export async function pushBlob<T>(
 	data: T,
 	client: SyncClient,
 	knownExists?: boolean,
+	keepalive = false,
 ): Promise<void> {
 	// Determine whether this sync ID already exists on the backend.
 	// If it doesn't we must include the registration_secret.
@@ -66,5 +67,12 @@ export async function pushBlob<T>(
 	const json = JSON.stringify(data);
 	const encrypted = await encrypt(json, cryptKey);
 
-	await client.push(syncId, secret, encrypted, isNew ? secret : undefined);
+	await client.push(
+		syncId,
+		secret,
+		encrypted,
+		isNew ? secret : undefined,
+		false,
+		keepalive,
+	);
 }

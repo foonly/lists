@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, watch } from "vue";
+import { ref, nextTick, watch, onMounted, onUnmounted } from "vue";
 import type { ListItem } from "@/models/list";
 import type { Suggestion } from "@/stores/local-memory";
 import { useAutofill } from "@/composables/useAutofill";
@@ -8,7 +8,6 @@ import AutofillMenu from "./AutofillMenu.vue";
 const props = defineProps<{
 	item: ListItem;
 	checksumMatch: boolean | null;
-	autoFocus?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -20,6 +19,7 @@ const emit = defineEmits<{
 	discard: [];
 	/** Text picked from autofill that belongs in another group: move it there. */
 	"move-to-group": [text: string, group: string];
+	"editing-change": [editing: boolean];
 }>();
 
 function isDone(): boolean {
@@ -138,14 +138,38 @@ function getAttribution(): string {
 }
 
 watch(
-	() => props.autoFocus,
+	isEditingInline,
 	(val) => {
-		if (val) {
-			startEdit();
-		}
+		emit("editing-change", val);
 	},
-	{ immediate: true },
+	{ flush: "sync" },
 );
+
+function handlePageHide() {
+	if (!isEditingInline.value) return;
+	if (localText.value.trim()) {
+		saveEdit();
+	}
+}
+
+function handleVisibilityChange() {
+	if (document.visibilityState === "hidden") {
+		handlePageHide();
+	}
+}
+
+onMounted(() => {
+	document.addEventListener("visibilitychange", handleVisibilityChange, true);
+	window.addEventListener("pagehide", handlePageHide, true);
+});
+
+onUnmounted(() => {
+	document.removeEventListener("visibilitychange", handleVisibilityChange, true);
+	window.removeEventListener("pagehide", handlePageHide, true);
+	if (isEditingInline.value) {
+		emit("editing-change", false);
+	}
+});
 </script>
 
 <template>

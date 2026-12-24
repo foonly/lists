@@ -91,6 +91,7 @@ export class SyncClient {
 		data: string,
 		registrationSecret?: string,
 		isRetry = false,
+		keepalive = false,
 	): Promise<void> {
 		const body: Record<string, string> = { data };
 
@@ -113,6 +114,8 @@ export class SyncClient {
 					"X-Sync-Signature": signature,
 				},
 				body: rawBody,
+				// Browsers reject keepalive requests whose body exceeds 64 KiB.
+				keepalive: keepalive && rawBody.length <= 60_000,
 			},
 		);
 
@@ -122,7 +125,14 @@ export class SyncClient {
 			// with a fresh (incremented) timestamp.
 			if (res.status === 401 && !isRetry) {
 				console.warn("SyncClient: 401 on push, retrying with new timestamp");
-				return this.push(syncId, secret, data, registrationSecret, true);
+				return this.push(
+					syncId,
+					secret,
+					data,
+					registrationSecret,
+					true,
+					keepalive,
+				);
 			}
 			throw new SyncHttpError(
 				`Failed to push sync data: ${res.status} ${res.statusText}${text ? ` — ${text}` : ""}`,
