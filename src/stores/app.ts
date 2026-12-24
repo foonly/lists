@@ -76,6 +76,7 @@ export const useAppStore = defineStore("app", () => {
 	let syncing = false;
 	/** A push was requested while one was in flight. */
 	let pendingSync = false;
+	let pendingKeepalive = false;
 
 	// ---------------------------------------------------------------------------
 	// Getters
@@ -145,6 +146,18 @@ export const useAppStore = defineStore("app", () => {
 		}, DEBOUNCE_MS);
 	}
 
+	function flushSync(): void {
+		if (!credentials.value || !state.value || !navigator.onLine) return;
+		if (!dirty.value && !debounceTimer) return;
+		if (debounceTimer) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		syncToBackend(0, undefined, true).catch((e) => {
+			console.warn("App state flush failed:", e);
+		});
+	}
+
 	// ---------------------------------------------------------------------------
 	// Actions
 	// ---------------------------------------------------------------------------
@@ -182,6 +195,22 @@ export const useAppStore = defineStore("app", () => {
 				if (dirty.value) {
 					scheduleDebouncedSync();
 				}
+			});
+			document.addEventListener("visibilitychange", () => {
+				if (document.visibilityState === "hidden") {
+					flushSync();
+				} else if (
+					document.visibilityState === "visible" &&
+					credentials.value &&
+					navigator.onLine
+				) {
+					pullFromBackend().catch((e) => {
+						console.warn("App state resume pull failed:", e);
+					});
+				}
+			});
+			window.addEventListener("pagehide", () => {
+				flushSync();
 			});
 		}
 
@@ -334,6 +363,13 @@ export const useAppStore = defineStore("app", () => {
 		const secret = generateSecret();
 
 		const now = Date.now();
+
+		// Push an empty ListBlob to the backend to register it before mutating
+		// local state, so a failed network request never leaves a phantom card.
+		const client = getClient();
+		const emptyBlob: ListBlob = { version: 1, items: [] };
+		await pushBlob(syncId, cryptKey, secret, emptyBlob, client);
+
 		const creds: ListCredentials = {
 			name,
 			syncId,
@@ -348,18 +384,7 @@ export const useAppStore = defineStore("app", () => {
 		};
 
 		state.value.lists.push(creds);
-		dirty.value = true;
-
-		// Push an empty ListBlob to the backend to register it.
-		// pushBlob auto-detects that the sync ID is new (GET returns 404)
-		// and includes the registration_secret in the POST.
-		const client = getClient();
-		const emptyBlob: ListBlob = { version: 1, items: [] };
-		await pushBlob(syncId, cryptKey, secret, emptyBlob, client);
-
-		saveToLocalStorage();
-
-		scheduleDebouncedSync();
+		commitLocalChange();
 
 		return creds;
 	}
@@ -483,6 +508,7 @@ export const useAppStore = defineStore("app", () => {
 	async function syncToBackend(
 		retryCount = 0,
 		knownExists?: boolean,
+		keepalive = false,
 	): Promise<void> {
 		if (!state.value || !credentials.value) return;
 		if (!dirty.value) return;
@@ -490,6 +516,7 @@ export const useAppStore = defineStore("app", () => {
 		// One push at a time; a request made meanwhile runs afterwards.
 		if (syncing) {
 			pendingSync = true;
+			pendingKeepalive ||= keepalive;
 			return;
 		}
 
@@ -504,18 +531,46 @@ export const useAppStore = defineStore("app", () => {
 
 		syncing = true;
 		const creds = credentials.value;
-		// Push a snapshot, so changes made during the request are detected
-		// afterwards instead of being marked as pushed.
-		const pushed: AppState = JSON.parse(JSON.stringify(state.value));
 		const client = getClient();
 		try {
+			let exists = knownExists;
+			// Pull and merge before pushing so stale multi-device state never
+			// overwrites changes from another device. Skip the extra GET on a
+			// keepalive page-hide flush so the POST finishes before suspension.
+			if (!keepalive && knownExists !== false) {
+				const remote = await pullBlob(
+					creds.syncId,
+					creds.secret,
+					creds.cryptKey,
+					AppStateSchema,
+					client,
+				);
+				if (credentials.value !== creds || !state.value) return;
+				if (remote) {
+					exists = true;
+					const merged = mergeAppStates(state.value, remote.data);
+					state.value = merged;
+					saveToLocalStorage();
+					if (sameAppState(merged, remote.data)) {
+						dirty.value = false;
+						return;
+					}
+				} else {
+					exists = false;
+				}
+			}
+
+			// Push a snapshot, so changes made during the request are detected
+			// afterwards instead of being marked as pushed.
+			const pushed: AppState = JSON.parse(JSON.stringify(state.value));
 			await pushBlob(
 				creds.syncId,
 				creds.cryptKey,
 				creds.secret,
 				pushed,
 				client,
-				knownExists,
+				exists,
+				keepalive,
 			);
 			if (state.value && sameAppState(state.value, pushed)) {
 				dirty.value = false;
@@ -535,8 +590,16 @@ export const useAppStore = defineStore("app", () => {
 		} finally {
 			syncing = false;
 			if (pendingSync) {
+				const immediate = pendingKeepalive;
 				pendingSync = false;
-				scheduleDebouncedSync();
+				pendingKeepalive = false;
+				if (immediate) {
+					syncToBackend(0, undefined, true).catch((e) => {
+						console.warn("App state flush failed:", e);
+					});
+				} else {
+					scheduleDebouncedSync();
+				}
 			}
 		}
 	}

@@ -168,10 +168,10 @@ async function handleShare() {
 function startEditName() {
 	nameInput.value = listName.value;
 	editingName.value = true;
-	setTimeout(() => {
+	nextTick(() => {
 		nameInputEl.value?.focus();
 		nameInputEl.value?.select();
-	}, 0);
+	});
 }
 
 function saveName() {
@@ -323,9 +323,10 @@ function destroySortables() {
 	sortableInstances.clear();
 }
 
-// Re-initialize sortables when the grouped items change (groups added/removed)
+// Re-initialize sortables only when the set or order of groups actually changes
+// (not on every item update, which would tear down an active drag mid-gesture).
 watch(
-	allGroupedItems,
+	() => allGroupedItems.value.map(([name]) => name).join("\u0000"),
 	() => {
 		nextTick(() => initSortables());
 	},

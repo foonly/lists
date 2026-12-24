@@ -16,9 +16,12 @@ export class SyncHub {
 	>();
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private shouldReconnect = true;
+	/** Timestamp when the document was hidden, to detect stale mobile sockets. */
+	private hiddenAt: number | null = null;
 	/** Failed subscribe attempts per sync ID since the last successful update. */
 	private retries = new Map<string, number>();
 	private static readonly MAX_SUBSCRIBE_RETRIES = 5;
+	private static readonly STALE_HIDDEN_MS = 15_000;
 
 	/** Observable connection status */
 	public status: Ref<ConnectionStatus> = ref("closed");
@@ -33,15 +36,37 @@ export class SyncHub {
 			window.addEventListener("online", () => {
 				if (this.shouldReconnect) {
 					console.log("SyncHub: Browser back online, forcing reconnect...");
-					if (this.reconnectTimer) {
-						clearTimeout(this.reconnectTimer);
-						this.reconnectTimer = null;
-					}
-					this.dropSocket();
-					this.connect();
+					this.forceReconnect();
+				}
+			});
+
+			document.addEventListener("visibilitychange", () => {
+				if (document.visibilityState === "hidden") {
+					this.hiddenAt = Date.now();
+					return;
+				}
+				if (!this.shouldReconnect || this.subscriptions.size === 0) return;
+				const wasHiddenFor =
+					this.hiddenAt !== null ? Date.now() - this.hiddenAt : 0;
+				this.hiddenAt = null;
+				const notOpen = !this.ws || this.ws.readyState !== WebSocket.OPEN;
+				if (notOpen || wasHiddenFor > SyncHub.STALE_HIDDEN_MS) {
+					console.log(
+						"SyncHub: App resumed, refreshing WebSocket connection...",
+					);
+					this.forceReconnect();
 				}
 			});
 		}
+	}
+
+	private forceReconnect() {
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		this.dropSocket();
+		this.connect();
 	}
 
 	async subscribe(syncId: string, secret: string, handler: UpdateHandler) {

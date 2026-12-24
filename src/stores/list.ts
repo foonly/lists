@@ -79,12 +79,19 @@ export const useListStore = defineStore("list", () => {
 			syncMeta.value.isOffline = true;
 		});
 
-		// Flush pending edits immediately when the user switches apps, locks
-		// their phone, or closes the tab so changes aren't stranded by the 2 s
-		// debounce timer.
+		// Flush pending edits when hidden/leaving; pull fresh state when returning
+		// from background so mobile sleep doesn't leave a stale list.
 		document.addEventListener("visibilitychange", () => {
 			if (document.visibilityState === "hidden") {
 				flushSync();
+			} else if (
+				document.visibilityState === "visible" &&
+				credentials.value &&
+				navigator.onLine
+			) {
+				sync(0, true).catch(() => {
+					/* errors captured in syncMeta */
+				});
 			}
 		});
 		window.addEventListener("pagehide", () => {
@@ -120,13 +127,26 @@ export const useListStore = defineStore("list", () => {
 	let pendingResync = false;
 	let pendingForce = false;
 	let pendingKeepalive = false;
+	/** A WebSocket update that arrived while editing was active. */
+	let pendingRemoteUpdate: {
+		remote: { data: string; timestamp: number };
+		gen: number;
+	} | null = null;
 
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-	// Run a sync that was skipped while the item editor was open.
+	// Run any remote update or sync that was deferred while an editor was open.
 	watch(editing, (isEditing) => {
-		if (!isEditing && pendingResync && credentials.value) {
+		if (isEditing || !credentials.value) return;
+		if (pendingRemoteUpdate) {
+			const deferred = pendingRemoteUpdate;
+			pendingRemoteUpdate = null;
+			handleRemoteUpdate(deferred.remote, deferred.gen).catch(() => {
+				/* errors captured in syncMeta */
+			});
+		}
+		if (pendingResync) {
 			runPendingResync();
 		}
 	});
@@ -393,6 +413,13 @@ export const useListStore = defineStore("list", () => {
 	): Promise<void> {
 		if (!credentials.value || gen !== session) return;
 
+		// Don't mutate blob.value while an editor is open (it would disturb
+		// active edits); keep the latest update and apply it once editing ends.
+		if (editing.value) {
+			pendingRemoteUpdate = { remote, gen };
+			return;
+		}
+
 		try {
 			const decrypted = await decrypt(remote.data, credentials.value.cryptKey);
 			if (gen !== session) return;
@@ -460,6 +487,7 @@ export const useListStore = defineStore("list", () => {
 		pendingResync = false;
 		pendingForce = false;
 		pendingKeepalive = false;
+		pendingRemoteUpdate = null;
 		// The item editor may still have been open when the list was left.
 		editing.value = false;
 
@@ -502,25 +530,28 @@ export const useListStore = defineStore("list", () => {
 		}
 
 		if (flushSnapshot) {
-			const { creds, blobJson, remoteExists } = flushSnapshot;
+			const { creds, blobJson } = flushSnapshot;
 			const client = getClient();
 			try {
 				let toPush = JSON.parse(blobJson) as ListBlob;
-				let exists = remoteExists;
-				if (!exists) {
-					const remote = await pullBlob(
-						creds.syncId,
-						creds.secret,
-						creds.cryptKey,
-						ListBlobSchema,
-						client,
-					);
-					if (remote) {
-						exists = true;
-						toPush = {
-							version: 1,
-							items: mergeListItems(toPush.items, remote.data.items),
-						};
+				let exists = false;
+				// Pull and merge before pushing so closing a list with a stale
+				// WebSocket never overwrites another user's edits.
+				const remote = await pullBlob(
+					creds.syncId,
+					creds.secret,
+					creds.cryptKey,
+					ListBlobSchema,
+					client,
+				);
+				if (remote) {
+					exists = true;
+					toPush = {
+						version: 1,
+						items: mergeListItems(toPush.items, remote.data.items),
+					};
+					if (stableStringify(toPush) === stableStringify(remote.data)) {
+						return;
 					}
 				}
 				await pushBlob(
@@ -808,9 +839,20 @@ export const useListStore = defineStore("list", () => {
 		syncingSession = gen;
 
 		try {
-			// If we haven't confirmed existence yet, or we're forcing a refresh,
-			// we MUST pull to see what's on the server.
-			if (!remoteExistsConfirmed.value || force) {
+			// Pull before pushing so edits made while the WebSocket was
+			// disconnected or stale never overwrite another user's changes.
+			// During a keepalive page-hide flush with a live socket, skip the
+			// extra GET so the POST can finish before the tab suspends.
+			const hasLocalDiff =
+				blob.value !== null &&
+				stableStringify(blob.value) !== lastKnownRemoteJson;
+			const shouldPull =
+				!remoteExistsConfirmed.value ||
+				force ||
+				(hasLocalDiff &&
+					!(keepalive && syncMeta.value.hubStatus === "open"));
+
+			if (shouldPull) {
 				syncMeta.value.status = "pulling";
 				const remote = await pullBlob(
 					creds.syncId,

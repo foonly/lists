@@ -79,10 +79,13 @@ function handleEscape(e: KeyboardEvent) {
 	}
 }
 
+// Watch only the edited item's ID (not the object reference) so a background
+// update to the list can never wipe what the user is currently typing.
 watch(
-	() => props.editItem,
-	(item) => {
-		if (item) {
+	() => props.editItem?.id ?? null,
+	(id) => {
+		const item = props.editItem;
+		if (id && item) {
 			text.value = item.text;
 			quantity.value = item.quantity !== null ? String(item.quantity) : "";
 			unit.value = item.unit ?? "";
